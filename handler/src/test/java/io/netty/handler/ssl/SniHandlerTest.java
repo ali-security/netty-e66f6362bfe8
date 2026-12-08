@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLEngine;
@@ -32,11 +33,14 @@ import io.netty.util.concurrent.Future;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
@@ -51,8 +55,10 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
+import io.netty.util.AsyncMapping;
 import io.netty.util.DomainNameMapping;
 import io.netty.util.DomainNameMappingBuilder;
 import io.netty.util.Mapping;
@@ -63,6 +69,7 @@ import io.netty.util.internal.ObjectUtil;
 import io.netty.util.internal.ResourcesUtil;
 import io.netty.util.internal.StringUtil;
 import org.hamcrest.CoreMatchers;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -710,5 +717,457 @@ public class SniHandlerTest {
         }
         clientHello.release();
         return result;
+    }
+
+    @Test
+    public void testSniHandlerFailsOnToBigClientHello() {
+        // Explicitly configured limit.
+        assertClientHelloRejected(new SniHandler(unusedMapping(), 10, 0), 0xFFFFFF);
+        assertClientHelloRejected(new SniHandler(unusedMapping(), 10, 0), 11);
+        assertClientHelloRejected(new SniHandler(unusedAsyncMapping(), 10, 0), 0xFFFFFF);
+    }
+
+    @Test
+    public void testSniHandlerDefaultConstructorRejectsHugeClientHello() {
+        // Nine attacker controlled bytes announcing a 16MB ClientHello must not make the handler allocate 16MB.
+        final AtomicInteger maxRequestedCapacity = new AtomicInteger();
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        final EmbeddedChannel ch = new EmbeddedChannel();
+        ch.config().setAllocator(new RecordingAllocator(maxRequestedCapacity));
+        ch.pipeline().addLast(new SniHandler(unusedMapping()), recorder);
+        try {
+            final ByteBuf header = clientHelloHeader(ch.alloc(), SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH);
+            assertThrows(TooLongFrameException.class, new Executable() {
+                @Override
+                public void execute() {
+                    ch.writeInbound(header);
+                }
+            });
+            assertRejectedAndClosed(ch, recorder);
+            assertTrue(maxRequestedCapacity.get() <= SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH,
+                    "allocated " + maxRequestedCapacity.get() + " bytes");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSniHandlerDefaultConstructorsRejectClientHelloAboveDefaultLimit() {
+        int length = SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH + 1;
+        assertClientHelloRejected(new SniHandler(unusedMapping()), length);
+        assertClientHelloRejected(new SniHandler(unusedMapping(), 0L), length);
+        assertClientHelloRejected(new SniHandler(unusedMapping(), 1000L), length);
+        assertClientHelloRejected(new SniHandler(mock(DomainNameMapping.class)), length);
+        assertClientHelloRejected(new SniHandler(unusedAsyncMapping()), length);
+        assertClientHelloRejected(new SniHandler(unusedAsyncMapping(), 0L), length);
+        assertClientHelloRejected(new TestSniHandler(), length);
+        assertClientHelloRejected(new TestSniHandler(0L), length);
+        assertClientHelloRejected(new TestClientHelloHandler(), length);
+    }
+
+    @Test
+    public void testSniHandlerDefaultConstructorAcceptsClientHelloOfDefaultLimit() {
+        // A ClientHello that is exactly as big as the default limit must still be accepted and buffered.
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel(new SniHandler(unusedMapping()), recorder);
+        try {
+            assertFalse(ch.writeInbound(
+                    clientHelloHeader(ch.alloc(), SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH)));
+            assertNull(recorder.event.get());
+            assertTrue(ch.isActive());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testAbstractSniHandlerAggregatesClientHelloOfDefaultLimit() {
+        final int handshakeLength = SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH;
+        TestSniHandler handler = new TestSniHandler();
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel(handler, recorder);
+        try {
+            // First record contains the handshake header and the first two bytes of the ClientHello.
+            ch.writeInbound(clientHelloHeader(ch.alloc(), handshakeLength));
+            int remaining = handshakeLength - 2;
+            while (remaining > 0) {
+                int recordLength = Math.min(16384, remaining);
+                ByteBuf record = ch.alloc().buffer(SslUtils.SSL_RECORD_HEADER_LENGTH + recordLength);
+                record.writeByte(0x16);
+                record.writeShort(0x0303);
+                record.writeShort(recordLength);
+                record.writeZero(recordLength);
+                remaining -= recordLength;
+                ch.writeInbound(record);
+                if (remaining > 0) {
+                    assertNull(recorder.event.get());
+                }
+            }
+            SniCompletionEvent evt = recorder.event.get();
+            assertNotNull(evt);
+            assertTrue(evt.isSuccess());
+            assertEquals(handshakeLength, handler.clientHelloLength.get());
+            assertTrue(ch.isActive());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testSniHandlerMaxClientHelloLengthZeroDisablesLimit() {
+        final AtomicInteger maxRequestedCapacity = new AtomicInteger();
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.config().setAllocator(new RecordingAllocator(maxRequestedCapacity));
+        ch.pipeline().addLast(new SniHandler(unusedMapping(), 0, 0L), recorder);
+        try {
+            assertFalse(ch.writeInbound(clientHelloHeader(ch.alloc(), SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH)));
+            assertNull(recorder.event.get());
+            assertTrue(ch.isActive());
+            // Without a limit the full announced length is allocated up-front.
+            assertEquals(SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH, maxRequestedCapacity.get());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testSniHandlerHonorsExplicitMaxClientHelloLength() {
+        int limit = 2 * SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH;
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel(new SniHandler(unusedMapping(), limit, 0L), recorder);
+        try {
+            assertFalse(ch.writeInbound(clientHelloHeader(ch.alloc(), limit)));
+            assertNull(recorder.event.get());
+            assertTrue(ch.isActive());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+        assertClientHelloRejected(new SniHandler(unusedMapping(), limit, 0L), limit + 1);
+    }
+
+    @Test
+    public void testSniHandlerMaxClientHelloLengthOutOfRange() {
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new SniHandler(unusedMapping(), -1, 0L);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new SniHandler(unusedMapping(), SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH + 1, 0L);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new SniHandler(unusedAsyncMapping(), -1, 0L);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new SniHandler(unusedAsyncMapping(), SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH + 1, 0L);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new SniHandler(unusedMapping(), 0, -1L);
+            }
+        });
+        // Boundaries are accepted.
+        assertNotNull(new SniHandler(unusedMapping(), 0, 0L));
+        assertNotNull(new SniHandler(unusedMapping(), SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH, 0L));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSniHandlerDefaults() {
+        assertEquals(0xFFFFFF, SslClientHelloHandler.MAX_CLIENT_HELLO_LENGTH);
+        assertEquals(64 * 1024, SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH);
+        assertEquals(TimeUnit.SECONDS.toMillis(10), AbstractSniHandler.DEFAULT_HANDSHAKE_TIMEOUT_MILLIS);
+
+        long defaultTimeout = AbstractSniHandler.DEFAULT_HANDSHAKE_TIMEOUT_MILLIS;
+        assertEquals(defaultTimeout, new SniHandler(unusedMapping()).handshakeTimeoutMillis);
+        assertEquals(defaultTimeout, new SniHandler(mock(DomainNameMapping.class)).handshakeTimeoutMillis);
+        assertEquals(defaultTimeout, new SniHandler(unusedAsyncMapping()).handshakeTimeoutMillis);
+        assertEquals(defaultTimeout, new TestSniHandler().handshakeTimeoutMillis);
+
+        // Explicit values are still honored.
+        assertEquals(1234L, new SniHandler(unusedMapping(), 1234L).handshakeTimeoutMillis);
+        assertEquals(1234L, new SniHandler(unusedAsyncMapping(), 1234L).handshakeTimeoutMillis);
+        assertEquals(0L, new SniHandler(unusedMapping(), 0, 0L).handshakeTimeoutMillis);
+        assertEquals(0L, new TestSniHandler(0L).handshakeTimeoutMillis);
+    }
+
+    @Test
+    public void testSniHandlerSchedulesDefaultHandshakeTimeout() {
+        // A peer that announces a ClientHello but never completes it must not be able to keep the connection
+        // (and the buffered ClientHello) around forever.
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast(new SniHandler(unusedMapping()), recorder);
+        try {
+            assertFalse(ch.writeInbound(
+                    clientHelloHeader(ch.alloc(), SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH)));
+            assertDefaultHandshakeTimeoutScheduled(ch, recorder);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testAbstractSniHandlerSchedulesDefaultHandshakeTimeout() {
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast(new TestSniHandler(), recorder);
+        try {
+            assertDefaultHandshakeTimeoutScheduled(ch, recorder);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testSniHandlerFiresHandshakeTimeout() throws Exception {
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast(new SniHandler(unusedMapping(), 200L), recorder);
+        try {
+            assertFalse(ch.writeInbound(
+                    clientHelloHeader(ch.alloc(), SslClientHelloHandler.DEFAULT_MAX_CLIENT_HELLO_LENGTH)));
+            assertHandshakeTimeoutFired(ch, recorder);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testAbstractSniHandlerFiresHandshakeTimeout() throws Exception {
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast(new TestSniHandler(200L), recorder);
+        try {
+            assertHandshakeTimeoutFired(ch, recorder);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testSniHandlerHandshakeTimeoutCancelledOnLookupComplete() throws Exception {
+        TestSniHandler handler = new TestSniHandler(200L);
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast(handler, recorder);
+        try {
+            // A ClientHello which is complete in one record finishes the lookup and so must cancel the timeout.
+            ByteBuf clientHello = ch.alloc().buffer();
+            clientHello.writeByte(0x16);              // Content Type: Handshake
+            clientHello.writeShort(0x0303);           // TLS 1.2
+            clientHello.writeShort(4 + 38);           // Packet length
+            clientHello.writeByte(0x01);              // Client Hello
+            clientHello.writeMedium(38);              // Length
+            clientHello.writeZero(38);
+            ch.writeInbound(clientHello);
+            SniCompletionEvent evt = recorder.event.get();
+            assertNotNull(evt);
+            assertTrue(evt.isSuccess());
+
+            Thread.sleep(400);
+            assertEquals(-1, ch.runScheduledPendingTasks());
+            assertTrue(ch.isActive());
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * Returns a TLS record which announces a {@code ClientHello} of {@code handshakeLength} bytes but only carries
+     * the first two bytes of it.
+     */
+    private static ByteBuf clientHelloHeader(ByteBufAllocator alloc, int handshakeLength) {
+        ByteBuf buffer = alloc.buffer(11);
+        buffer.writeByte(0x16);              // Content Type: Handshake
+        buffer.writeShort(0x0303);           // TLS 1.2
+        buffer.writeShort(0x0006);           // Packet length
+        buffer.writeByte(0x01);              // Client Hello
+        buffer.writeMedium(handshakeLength); // Length
+        buffer.writeShort(0x0303);           // TLS 1.2
+        return buffer;
+    }
+
+    private static void assertClientHelloRejected(ChannelHandler handler, int handshakeLength) {
+        SniCompletionEventRecorder recorder = new SniCompletionEventRecorder();
+        final EmbeddedChannel ch = new EmbeddedChannel(handler, recorder);
+        try {
+            final ByteBuf header = clientHelloHeader(ch.alloc(), handshakeLength);
+            TooLongFrameException e = assertThrows(TooLongFrameException.class, new Executable() {
+                @Override
+                public void execute() {
+                    ch.writeInbound(header);
+                }
+            });
+            assertThat(e.getMessage(), CoreMatchers.containsString(": " + handshakeLength));
+            assertRejectedAndClosed(ch, recorder);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    private static void assertRejectedAndClosed(EmbeddedChannel ch, SniCompletionEventRecorder recorder) {
+        SniCompletionEvent evt = recorder.event.get();
+        assertNotNull(evt);
+        assertFalse(evt.isSuccess());
+        assertThat(evt.cause(), CoreMatchers.instanceOf(TooLongFrameException.class));
+        // The connection must be closed so the remote peer can not keep it around.
+        assertFalse(ch.isActive());
+    }
+
+    /**
+     * {@link EmbeddedChannel} of this version can not freeze or advance its clock, so assert on the delay of the
+     * scheduled handshake timeout instead of waiting for the full default timeout.
+     */
+    private static void assertDefaultHandshakeTimeoutScheduled(EmbeddedChannel ch,
+                                                               SniCompletionEventRecorder recorder) {
+        long delayNanos = ch.runScheduledPendingTasks();
+        assertNull(recorder.event.get());
+        assertTrue(ch.isActive());
+        long defaultNanos = TimeUnit.MILLISECONDS.toNanos(AbstractSniHandler.DEFAULT_HANDSHAKE_TIMEOUT_MILLIS);
+        assertTrue(delayNanos <= defaultNanos, "handshake timeout scheduled in " + delayNanos + "ns");
+        assertTrue(delayNanos > defaultNanos - TimeUnit.SECONDS.toNanos(5),
+                "handshake timeout scheduled in " + delayNanos + "ns");
+    }
+
+    private static void assertHandshakeTimeoutFired(EmbeddedChannel ch, SniCompletionEventRecorder recorder)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (recorder.event.get() == null && System.nanoTime() - deadline < 0) {
+            Thread.sleep(10);
+            ch.runScheduledPendingTasks();
+        }
+        SniCompletionEvent evt = recorder.event.get();
+        assertNotNull(evt);
+        assertEquals(SslHandshakeTimeoutException.class, evt.cause().getClass());
+        assertFalse(ch.isActive());
+    }
+
+    private static Mapping<String, SslContext> unusedMapping() {
+        return new Mapping<String, SslContext>() {
+            @Override
+            public SslContext map(String input) {
+                throw new UnsupportedOperationException("Should not be called");
+            }
+        };
+    }
+
+    private static AsyncMapping<String, SslContext> unusedAsyncMapping() {
+        return new AsyncMapping<String, SslContext>() {
+            @Override
+            public Future<SslContext> map(String input, Promise<SslContext> promise) {
+                throw new UnsupportedOperationException("Should not be called");
+            }
+        };
+    }
+
+    private static final class SniCompletionEventRecorder extends ChannelInboundHandlerAdapter {
+        final AtomicReference<SniCompletionEvent> event = new AtomicReference<SniCompletionEvent>();
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+            if (evt instanceof SniCompletionEvent) {
+                event.compareAndSet(null, (SniCompletionEvent) evt);
+            } else {
+                ctx.fireUserEventTriggered(evt);
+            }
+        }
+    }
+
+    /**
+     * {@link ByteBufAllocator} which records the biggest capacity that was requested from it.
+     */
+    private static final class RecordingAllocator extends AbstractByteBufAllocator {
+        private final AtomicInteger maxRequestedCapacity;
+
+        RecordingAllocator(AtomicInteger maxRequestedCapacity) {
+            super(false);
+            this.maxRequestedCapacity = maxRequestedCapacity;
+        }
+
+        @Override
+        protected ByteBuf newHeapBuffer(int initialCapacity, int maxCapacity) {
+            record(initialCapacity);
+            return UnpooledByteBufAllocator.DEFAULT.heapBuffer(initialCapacity, maxCapacity);
+        }
+
+        @Override
+        protected ByteBuf newDirectBuffer(int initialCapacity, int maxCapacity) {
+            record(initialCapacity);
+            return UnpooledByteBufAllocator.DEFAULT.directBuffer(initialCapacity, maxCapacity);
+        }
+
+        @Override
+        public boolean isDirectBufferPooled() {
+            return false;
+        }
+
+        private void record(int capacity) {
+            for (;;) {
+                int current = maxRequestedCapacity.get();
+                if (capacity <= current || maxRequestedCapacity.compareAndSet(current, capacity)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * {@link AbstractSniHandler} that uses the constructors which custom SNI handlers inherit.
+     */
+    private static final class TestSniHandler extends AbstractSniHandler<Object> {
+        final AtomicInteger clientHelloLength = new AtomicInteger(-1);
+
+        TestSniHandler() {
+            super();
+        }
+
+        TestSniHandler(long handshakeTimeoutMillis) {
+            super(handshakeTimeoutMillis);
+        }
+
+        @Override
+        protected Future<Object> lookup(ChannelHandlerContext ctx, ByteBuf clientHello) throws Exception {
+            clientHelloLength.set(clientHello == null ? -1 : clientHello.readableBytes());
+            return super.lookup(ctx, clientHello);
+        }
+
+        @Override
+        protected Future<Object> lookup(ChannelHandlerContext ctx, String hostname) {
+            return ctx.executor().newSucceededFuture(null);
+        }
+
+        @Override
+        protected void onLookupComplete(ChannelHandlerContext ctx, String hostname, Future<Object> future) {
+            ctx.pipeline().remove(this);
+        }
+    }
+
+    /**
+     * {@link SslClientHelloHandler} that uses its default constructor.
+     */
+    private static final class TestClientHelloHandler extends SslClientHelloHandler<Object> {
+        @Override
+        protected Future<Object> lookup(ChannelHandlerContext ctx, ByteBuf clientHello) {
+            return ctx.executor().newSucceededFuture(null);
+        }
+
+        @Override
+        protected void onLookupComplete(ChannelHandlerContext ctx, Future<Object> future) {
+            ctx.pipeline().remove(this);
+        }
     }
 }
