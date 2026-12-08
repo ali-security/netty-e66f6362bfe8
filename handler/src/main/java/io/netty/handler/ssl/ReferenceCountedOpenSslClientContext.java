@@ -22,6 +22,7 @@ import io.netty.internal.tcnative.SSLContext;
 
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 
 import java.util.Arrays;
@@ -215,6 +216,17 @@ public final class ReferenceCountedOpenSslClientContext extends ReferenceCounted
         @Override
         void verify(ReferenceCountedOpenSslEngine engine, X509Certificate[] peerCerts, String auth)
                 throws Exception {
+            // A plain X509TrustManager can not perform endpoint identification (hostname verification). This
+            // callback is only used when the X509TrustManager could not be wrapped into an X509ExtendedTrustManager
+            // (for example because sun.misc.Unsafe is not available), so fail closed instead of silently skipping
+            // the endpoint identification that was requested for the engine.
+            String endpointIdentificationAlgorithm = engine.endPointIdentificationAlgorithmIfEnabled();
+            if (endpointIdentificationAlgorithm != null) {
+                throw new CertificateException(
+                        "Endpoint identification algorithm '" + endpointIdentificationAlgorithm + "' is " +
+                        "configured but the trust manager does not support extended trust manager verification. " +
+                        "Please provide an X509ExtendedTrustManager or use the SslProvider.JDK.");
+            }
             manager.checkServerTrusted(peerCerts, auth);
         }
     }
